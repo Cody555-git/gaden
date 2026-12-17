@@ -1,7 +1,7 @@
 [submodule "gaden_common/third_party/gaden_core"]
 	path = gaden_common/third_party/gaden_core
-	url = git@github.com:Windrist/gaden_core.git
-	branch = feat/pulsed-release
+	url = git@github.com:Cody555-git/gaden_core.git
+	branch = osl/main
 [submodule "gaden_common/third_party/gaden_gui"]
 	path = gaden_common/third_party/gaden_gui
 	url = git@github.com:MAPIRlab/gaden_gui.git
