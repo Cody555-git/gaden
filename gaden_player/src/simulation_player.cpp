@@ -7,6 +7,9 @@
 #define GADEN_LOGGER_ID "GadenPlayer"
 #include <gaden_common/Utils.hpp>
 
+#include <chrono>
+#include <cmath>
+
 #include "gaden/core/Assertions.hpp"
 #include "gaden/internal/MathUtils.hpp"
 #include "gaden/internal/PathUtils.hpp"
@@ -101,18 +104,27 @@ void Player::run()
     auto serviceWind = create_service<gaden_msgs::srv::WindPosition>(
         "wind_value", std::bind(&Player::GetWindValue_srv, this, std::placeholders::_1, std::placeholders::_2));
 
-    // Loop
-    rclcpp::Rate r(100); // Set max rate at 100Hz (for handling services - Top Speed!!)
+    // Loop: wait for a request, at most 1 ms (wall). It was a fixed 100 Hz loop on the wall clock that played at most one frame per
+    // turn: above 10 times real time the playback fell behind the simulator (at 20 times: 4 frames per simulated second instead of
+    // 10) and a sensor waited up to 10 ms, 0.2 simulated seconds, for its answer (osl, 2026-12-25).
     auto shared_this = shared_from_this();
+    rclcpp::executors::SingleThreadedExecutor executor;
+    executor.add_node(shared_this);
 
     // playback frequency
     float player_freq = declare_parameter<float>("player_freq", 1); // Hz
     GADEN_INFO("player_freq {:.2f} Hz", player_freq);
     // Advance on the node clock (sim time when use_sim_time is set), not the wall clock, so that the playback keeps step with a
     // simulator running faster or slower than real time (osl, 2026-11-17; was gaden::Utils::Time::Countdown on the wall clock).
-    // A step is due every 1 / player_freq s of node time; after a gap of more than 5 steps (the clock started or jumped) the
-    // playback restarts its step grid from now instead of catching up.
+    // A step is due every 1 / player_freq s of node time, and every step that is due is played; only when the clock starts, goes back
+    // or jumps by more than 50 steps does the playback restart its step grid from now instead of catching up (5 steps until
+    // 2026-12-25: at 20 times real time a delay of 25 ms was enough to lose them for good).
+    // sync_to_clock (default false): the frame is a function of the node clock alone, first frame + floor(clock * player_freq), whenever
+    // this node came up. With a simulator whose clock starts at 0, the gas at simulated time t is then the same in every run.
     const rclcpp::Duration period = rclcpp::Duration::from_seconds(1.0 / player_freq);
+
+    const bool sync_to_clock = declare_parameter<bool>("sync_to_clock", false);
+    int64_t played = 0; // frames after the first one (sync_to_clock)
 
     // load the first timestep immediately
     Scene->AdvanceTimestep();
@@ -121,22 +133,26 @@ void Player::run()
     while (rclcpp::ok())
     {
         rclcpp::Time t = now();
-        if (t < time_last_loaded_file || t - time_last_loaded_file > period * 5.0)
-            time_last_loaded_file = t;  // clock started, jumped or went back: no catch-up
-        else if (t - time_last_loaded_file >= period)
+        bool advanced = false;
+        if (sync_to_clock)
         {
-            // Read Gas and Wind data from log_files
-            Scene->AdvanceTimestep();
-
-            displayCurrentGasDistribution(); // Rviz visualization
-
-            time_last_loaded_file = time_last_loaded_file + period;
+            const int64_t due = static_cast<int64_t>(std::floor(t.seconds() * player_freq + 1e-6));
+            for (; played < due; played++, advanced = true)
+                Scene->AdvanceTimestep();
+        }
+        else if (time_last_loaded_file.nanoseconds() == 0 || t < time_last_loaded_file || t - time_last_loaded_file > period * 50.0)
+            time_last_loaded_file = t; // clock started, jumped or went back: no catch-up
+        else
+        {
+            for (; t - time_last_loaded_file >= period; time_last_loaded_file = time_last_loaded_file + period, advanced = true)
+                Scene->AdvanceTimestep();
         }
 
-        // Attend service request at max rate!
-        // This allows sensors to have higher sampling rates than the simulation update
-        rclcpp::spin_some(shared_this);
-        r.sleep();
+        if (advanced)
+            displayCurrentGasDistribution(); // Rviz visualization
+
+        // Answer requests as they come. This allows sensors to have higher sampling rates than the simulation update
+        executor.spin_once(std::chrono::milliseconds(1));
     }
 }
 
@@ -260,6 +276,9 @@ void Player::displayCurrentGasDistribution()
 
     visualization_msgs::msg::MarkerArray sourceMarkerArray;
 
+    // The particles are only for RViz and cost more than everything else here: not made when nobody looks (osl, 2026-12-25)
+    const bool show_gas = gasMarkerPub->get_subscription_count() > 0;
+
     const auto& simulations = Scene->GetSimulations();
     for (int i = 0; i < simulations.size(); i++)
     {
@@ -267,7 +286,10 @@ void Player::displayCurrentGasDistribution()
         size_t count = 0;
 
         // fill the gas marker, depending on whether it's a filament list simulation or a concentration map simulation
-        if (mode == gaden::PlaybackSimulation::Mode::Filaments)
+        if (!show_gas)
+        {
+        }
+        else if (mode == gaden::PlaybackSimulation::Mode::Filaments)
         {
             auto const& filaments = simulations[i]->GetFilaments();
             count = FillMarkerArray(gasMarker.points, filaments);
@@ -288,7 +310,8 @@ void Player::displayCurrentGasDistribution()
     }
 
     // Display particles
-    gasMarkerPub->publish(gasMarker);
+    if (show_gas)
+        gasMarkerPub->publish(gasMarker);
     sourceMarkerPub->publish(sourceMarkerArray);
 }
 
